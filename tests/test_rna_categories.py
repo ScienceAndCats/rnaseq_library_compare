@@ -14,7 +14,7 @@ from rnaseq_compare.cli import main
 from rnaseq_compare.io import InputError, load_sources, Catalog, comparison_pairs
 from rnaseq_compare.de import prepare_plans
 from rnaseq_compare.rna_annotation import RNAIndex, SUBTYPES, subtype
-from rnaseq_compare.rna_categories import (CATEGORIES, Stage, classify_stage, member,
+from rnaseq_compare.rna_categories import (CATEGORIES, Stage, classify_stage, member, resolve_intergenic_bins,
                                           prepare_categories, discover_stages, CategoryData,
                                           analyze_categories, MissingCategoryInput)
 
@@ -91,7 +91,7 @@ def test_reverse_proper_pairs_and_unsequenced_gap(annotation, tmp_path):
         ("cds_gap", 80, "10M", 99), ("small", 300, "10M", 163),
         ("cds_gap", 210, "10M", 147), ("small", 340, "10M", 83)])
     index = RNAIndex(annotation, {"chrom": 3000}, strand="reverse")
-    total, counts, ambiguous = classify_stage(Stage("S", "dna", path, annotation, "reverse"), True, index)
+    total, counts, ambiguous, unbinned = classify_stage(Stage("S", "dna", path, annotation, "reverse"), True, index)
     assert total["sRNA_ncRNA"] == 1
     assert total["intergenic_unannotated"] == 1
     assert total["CDS"] == total["rRNA"] == 0
@@ -103,7 +103,7 @@ def test_ambiguous_counts_retained_but_not_invented_features(tmp_path):
     gff.write_text("chrom\tt\tncRNA\t101\t200\t.\t+\t.\tID=a\n"
                    "chrom\tt\tncRNA\t151\t250\t.\t+\t.\tID=b\n")
     path = sam_file(tmp_path / "amb.sam", [("multi", 160, "10M", 0), ("secondary", 100, "10M", 256), ("supp", 100, "10M", 2048)])
-    total, counts, ambiguous = classify_stage(Stage("S", "dna", path, gff, "forward"), False, RNAIndex(gff, {"chrom": 3000}))
+    total, counts, ambiguous, unbinned = classify_stage(Stage("S", "dna", path, gff, "forward"), False, RNAIndex(gff, {"chrom": 3000}))
     assert total == {"sRNA_ncRNA": 1}
     assert not counts
     assert ambiguous == {"sRNA_ncRNA": 1}
@@ -310,3 +310,36 @@ def test_category_specific_actual_de_and_untestable_panel(simple_config, tmp_pat
     ("misc_RNA", {}, "other_noncoding_RNA"), ("five_prime_UTR", {}, "UTR_transcript_regions")])
 def test_subtype_mapping(typ, attrs, expected):
     assert subtype(typ.lower(), attrs) == expected
+
+
+def test_intergenic_bin_mode_resolution():
+    assert resolve_intergenic_bins("auto", {"forward"}) == "per_strand"
+    assert resolve_intergenic_bins("auto", {"forward", "reverse"}) == "per_strand"
+    assert resolve_intergenic_bins("auto", {"unstranded"}) == "per_strand"
+    assert resolve_intergenic_bins("auto", {"forward", "unstranded"}) == "shared"
+    assert resolve_intergenic_bins("auto", {"reverse", "unstranded"}) == "shared"
+    assert resolve_intergenic_bins("stranded", {"forward", "unstranded"}) == "per_strand"
+    assert resolve_intergenic_bins("unstranded", {"forward"}) == "shared"
+
+
+def test_shared_intergenic_bins_match_unstranded_library(annotation, tmp_path):
+    unstranded = RNAIndex(annotation, {"chrom": 3000}, strand="unstranded")
+    stranded = RNAIndex(annotation, {"chrom": 3000}, strand="forward", intergenic_bins="shared")
+    per_strand = RNAIndex(annotation, {"chrom": 3000}, strand="forward")
+    intergenic = lambda idx: {f for f, c in idx.features.items() if c == "intergenic_unannotated"}
+    # Shared mode gives stranded and unstranded libraries identical intergenic features.
+    assert intergenic(stranded) == intergenic(unstranded)
+    assert intergenic(stranded) and all(f.endswith(":.") for f in intergenic(stranded))
+    assert intergenic(per_strand) != intergenic(unstranded)
+    # Annotated features keep the same strand-aware assignment.
+    assert stranded.classify("chrom", [(100, 110)], "+")[0] == "CDS"
+    # Antisense to geneA: intergenic for a stranded library, but in no shared bin.
+    assert stranded.classify("chrom", [(100, 110)], "-") == ("intergenic_unannotated", set())
+    cls, features = stranded.classify("chrom", [(2000, 2010)], "-")
+    assert cls == "intergenic_unannotated" and features == unstranded.classify("chrom", [(2000, 2010)], None)[1]
+    # classify_stage reports unbinned observations separately from ambiguity.
+    path = sam_file(tmp_path / "antisense.sam", [("anti", 100, "10M", 16), ("free", 2000, "10M", 0)])
+    total, counts, ambiguous, unbinned = classify_stage(Stage("S", "dna", path, annotation, "forward"), False, stranded)
+    assert total["intergenic_unannotated"] == 2
+    assert unbinned["intergenic_unannotated"] == 1 and not ambiguous
+    assert sum(counts.values()) == 1
