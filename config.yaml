@@ -72,6 +72,9 @@ rna_categories:
   enabled: true
   require_alignments: false
   intergenic_bin_bp: 1000
+  # auto: shared strand-agnostic intergenic bins only when stranded and
+  # unstranded libraries are mixed; stranded/unstranded force one definition.
+  intergenic_bins: auto
   write_read_assignments: false    # Optional potentially large read-to-class CSV.
   categories:
     - bacteria_aligned

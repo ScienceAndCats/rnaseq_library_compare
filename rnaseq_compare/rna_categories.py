@@ -48,7 +48,8 @@ def settings(config):
         block = {}
     if not isinstance(block, dict):
         raise InputError("rna_categories must be a mapping.")
-    unknown = set(block) - {"enabled", "require_alignments", "categories", "intergenic_bin_bp", "write_read_assignments"}
+    unknown = set(block) - {"enabled", "require_alignments", "categories", "intergenic_bin_bp", "write_read_assignments",
+                            "intergenic_bins"}
     if unknown:
         raise InputError(f"Unknown rna_categories settings: {sorted(unknown)}")
     for key in ("enabled", "require_alignments", "write_read_assignments"):
@@ -60,7 +61,27 @@ def settings(config):
     bin_bp = block.get("intergenic_bin_bp", 1000)
     if isinstance(bin_bp, bool) or not isinstance(bin_bp, int) or bin_bp < 1:
         raise InputError("rna_categories.intergenic_bin_bp must be a positive integer.")
-    return dict(block, categories=chosen, intergenic_bin_bp=bin_bp)
+    mode = block.get("intergenic_bins", "auto")
+    if mode not in {"auto", "stranded", "unstranded"}:
+        raise InputError("rna_categories.intergenic_bins must be auto, stranded, or unstranded.")
+    return dict(block, categories=chosen, intergenic_bin_bp=bin_bp, intergenic_bins=mode)
+
+
+def resolve_intergenic_bins(option, strands):
+    """Choose per-strand or shared intergenic bins for one analysis.
+
+    Per-strand bins of stranded libraries (``:+``/``:-``) and the ``:.`` bins of
+    unstranded libraries have different IDs and extents, so a comparison that
+    mixes them cannot share intergenic features. ``auto`` switches every library
+    to shared strand-agnostic bins only in that mixed case; otherwise the
+    original per-library definition is kept unchanged.
+    """
+    strands = set(strands)
+    if option == "unstranded":
+        return "shared"
+    if option == "stranded":
+        return "per_strand"
+    return "shared" if "unstranded" in strands and strands & {"forward", "reverse"} else "per_strand"
 
 
 def resolve_retained(value, source, base=None):
@@ -189,6 +210,7 @@ def discover_stages(source, spec, config, samples=None):
 
 @dataclass
 class CategoryData:
+    intergenic_bins: str = "per_strand"
     sources: list = field(default_factory=list)
     classes: dict = field(default_factory=dict)
     totals: list = field(default_factory=list)
@@ -202,7 +224,7 @@ class CategoryData:
 def classify_stage(stage, paired, index, assignment_writer=None, sample_id="", positions=None):
     import pysam
 
-    totals, counts, ambiguous = Counter(), Counter(), Counter()
+    totals, counts, ambiguous, unbinned = Counter(), Counter(), Counter(), Counter()
     with tempfile.TemporaryDirectory(prefix="rnaseq-categories-") as temp:
         path = stage.alignment
         # Proper mates must be grouped even if only coordinate-sorted BAMs
@@ -249,18 +271,20 @@ def classify_stage(stage, paired, index, assignment_writer=None, sample_id="", p
                             position = index.relative_position(fid, first.reference_name, blocks)
                             if position is not None:
                                 positions.setdefault(fid, np.zeros(100, dtype=np.int64))[min(99, int(position*100))] += 1
-                    else:
+                    elif features:
                         ambiguous[cls] += 1
+                    else:
+                        unbinned[cls] += 1
                     if assignment_writer:
-                        assignment_writer.writerow([sample_id, stage.kind, name, cls, ";".join(sorted(features)),
-                                                    "assigned" if len(features) == 1 else "ambiguous_feature"])
+                        status = "assigned" if len(features) == 1 else "ambiguous_feature" if features else "unbinned_intergenic"
+                        assignment_writer.writerow([sample_id, stage.kind, name, cls, ";".join(sorted(features)), status])
     if stage.expected:
         expected = read_json(stage.expected)
         actual = {"rRNA": totals["rRNA"], "CDS": totals["CDS"],
                   "other_RNA": sum(totals[c] for c in SUBTYPES), "intergenic_unannotated": totals["intergenic_unannotated"]}
         if expected.get("aligned") != sum(totals.values()) or expected.get("categories") != actual:
             raise InputError(f"Reconstructed categories disagree with {stage.expected}; check strand, GFF version, and stage alignments.")
-    return totals, counts, ambiguous
+    return totals, counts, ambiguous, unbinned
 
 
 def prepare_categories(sources, selected, config, warnings):
@@ -282,12 +306,34 @@ def prepare_categories(sources, selected, config, warnings):
     cache = {}
     used_alignments = {}
     specs = {str(s["id"]): s for s in config["inputs"]}
+    # Discover every source's stages first: the intergenic bin definition must
+    # be the same for all libraries in one analysis.
+    discovered = {}
+    for source in sources:
+        samples = [k.split("::", 1)[1] for k in selected if k.startswith(source.id + "::")]
+        if samples:
+            try:
+                discovered[source.id] = discover_stages(source, specs[source.id], config, samples)
+            except MissingCategoryInput as exc:
+                discovered[source.id] = exc
+    strands = {stage.strand for value in discovered.values() if isinstance(value, list) for stage in value}
+    bin_mode = resolve_intergenic_bins(options["intergenic_bins"], strands)
+    data.intergenic_bins = bin_mode
+    if bin_mode == "shared" and options["intergenic_bins"] == "auto":
+        warnings.append("Selected libraries mix stranded and unstranded category strands "
+                        f"({', '.join(sorted(strands))}); intergenic features use shared strand-agnostic bins "
+                        "(intervals unannotated on both strands) for every library. Stranded intergenic "
+                        "observations that overlap only opposite-strand annotation still count in the "
+                        "intergenic total but are excluded from intergenic features (unbinned; see "
+                        "rna_categories/alignment_provenance.csv).")
     for source in sources:
         samples = [k.split("::", 1)[1] for k in selected if k.startswith(source.id + "::")]
         if not samples:
             continue
         try:
-            stages = discover_stages(source, specs[source.id], config, samples)
+            stages = discovered[source.id]
+            if isinstance(stages, MissingCategoryInput):
+                raise stages
             seen = set()
             kinds_by_sample = defaultdict(set)
             for stage in stages:
@@ -316,10 +362,10 @@ def prepare_categories(sources, selected, config, warnings):
             for stage in stages:
                 with pysam.AlignmentFile(str(stage.alignment), "rb" if stage.alignment.suffix == ".bam" else "r") as handle:
                     references = dict(zip(handle.references, handle.lengths))
-                cache_key = (stage.gff, tuple(sorted(references.items())), stage.kind, stage.strand, options["intergenic_bin_bp"], source.id)
+                cache_key = (stage.gff, tuple(sorted(references.items())), stage.kind, stage.strand, options["intergenic_bin_bp"], source.id, bin_mode)
                 if cache_key not in cache:
                     cache[cache_key] = RNAIndex(stage.gff, references, stage.kind, stage.strand,
-                                              options["intergenic_bin_bp"], maps.get(source.id))
+                                              options["intergenic_bin_bp"], maps.get(source.id), bin_mode)
                 index = cache[cache_key]
                 signature = (stage.gff, index.reference_signature, stage.strand)
                 if stage.kind in signatures and signatures[stage.kind] != signature:
@@ -327,7 +373,7 @@ def prepare_categories(sources, selected, config, warnings):
                 signatures[stage.kind] = signature
                 key = f"{source.id}::{stage.sample}"
                 positions = {} if config.get("analysis", {}).get("import_positional_profiles", True) else None
-                totals, counts, ambiguous = classify_stage(stage, source.layout == "paired", index, writer, key, positions)
+                totals, counts, ambiguous, unbinned = classify_stage(stage, source.layout == "paired", index, writer, key, positions)
                 if positions is not None:
                     data.positions[(key, stage.kind)] = positions
                 values[stage.sample].update(counts)
@@ -339,7 +385,8 @@ def prepare_categories(sources, selected, config, warnings):
                 data.provenance.append({"sample_id": key, "stage": stage.kind, "strand": stage.strand,
                     "alignment": str(stage.alignment), "alignment_sha256": file_sha256(stage.alignment),
                     "gff": str(stage.gff), "gff_sha256": file_sha256(stage.gff),
-                    "aligned_observations": sum(totals.values()), "ambiguous_feature_observations": sum(ambiguous.values())})
+                    "aligned_observations": sum(totals.values()), "ambiguous_feature_observations": sum(ambiguous.values()),
+                    "intergenic_bins": bin_mode, "unbinned_intergenic_observations": sum(unbinned.values())})
             frame = pd.DataFrame({s: [values[s][f] for f in sorted(classes)] for s in samples},
                                  index=pd.Index(sorted(classes), name="gene_id"), dtype=np.int64)
             category_source = replace(source, counts=frame, intervals={f: merge_intervals(v) for f, v in intervals.items()})

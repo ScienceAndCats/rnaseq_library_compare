@@ -236,10 +236,35 @@ rna_categories:
   enabled: true
   require_alignments: true      # Stop if a selected source cannot be reconstructed.
   intergenic_bin_bp: 1000
+  intergenic_bins: auto         # auto, stranded, or unstranded (see below).
   write_read_assignments: true  # Optional large read-name/stage/class/feature CSV.
   # Omit categories to analyze all twelve panels; or select a subset:
   # categories: [bacteria_rRNA, other_RNA_total, sRNA_ncRNA, tRNA_tmRNA]
 ```
+
+#### Mixing stranded and unstranded libraries
+
+Intergenic features of a stranded library are per-strand bins (`...:+`,
+`...:-`) over intervals unannotated on that strand, so the antisense side of an
+annotated gene is an intergenic bin. An unstranded library, for example cDNA
+made with random hexamers *before* a directional kit such as NEB Ultra II
+Directional, which then carries no dUTP strand mark, has `...:.` bins over
+intervals unannotated on **both** strands. These IDs never match, so a mixed
+comparison would fail the shared-feature check for every panel containing
+intergenic features.
+
+`intergenic_bins: auto` (default) keeps the original per-library definition
+unless the selected libraries mix `unstranded` with `forward`/`reverse` category
+strands. Then **every** library uses the shared strand-agnostic `...:.` bins.
+Annotated classes keep their strand-aware assignment, and category totals are
+unchanged: a stranded observation overlapping only opposite-strand annotation
+is still intergenic/unannotated, but lies in no shared bin. It is excluded from
+intergenic feature analyses and counted as `unbinned_intergenic_observations`
+in `rna_categories/alignment_provenance.csv` (and `unbinned_intergenic` in
+`read_assignments.csv`). `stranded`/`unstranded` force either definition.
+
+Category totals still reflect each library's own strandedness: in an
+unstranded library, antisense reads over a gene count toward that gene's class.
 
 Automatic discovery uses current-run stages in `run_manifest.json` plus
 `reference_manifest.json` for short-read and Agilent outputs, including stages

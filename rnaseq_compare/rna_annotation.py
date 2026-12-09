@@ -93,8 +93,18 @@ def complement(spans, length):
 
 
 class RNAIndex:
-    def __init__(self, gff, references, kind="dna", strand="forward", bin_bp=1000, gene_map=None):
+    def __init__(self, gff, references, kind="dna", strand="forward", bin_bp=1000, gene_map=None,
+                 intergenic_bins="per_strand"):
+        """``intergenic_bins="shared"`` builds strand-agnostic ``:.`` bins over
+        intervals free of annotation on BOTH strands for every library, so that
+        stranded and unstranded libraries have comparable intergenic features.
+        A stranded observation overlapping only opposite-strand annotation is
+        still intergenic/unannotated, but has no shared bin (it is "unbinned").
+        """
+        if intergenic_bins not in {"per_strand", "shared"}:
+            raise InputError(f"Invalid intergenic bin mode: {intergenic_bins}")
         self.kind = kind
+        self.shared_intergenic = intergenic_bins == "shared"
         self.bins = defaultdict(list)
         self.features = {}
         self.intervals = {}
@@ -156,10 +166,11 @@ class RNAIndex:
 
         # Reference-anchored bins on annotation-free intervals provide stable,
         # explicit features for intergenic analysis, rather than fake gene IDs.
-        strands = (".",) if strand == "unstranded" else ("+", "-")
+        shared = strand == "unstranded" or self.shared_intergenic
+        strands = (".",) if shared else ("+", "-")
         for ref, length in sorted(references.items()):
             for selected_strand in strands:
-                eligible = ("+", "-", ".", "?") if strand == "unstranded" else (selected_strand, ".", "?")
+                eligible = ("+", "-", ".", "?") if shared else (selected_strand, ".", "?")
                 annotated = [s for st in eligible for s in coverage.get((ref, st), ())]
                 for lo, hi in complement(annotated, length):
                     start = lo
@@ -212,4 +223,8 @@ class RNAIndex:
         for cls in PRIORITY:
             if hits[cls]:
                 return cls, hits[cls]
+        if self.shared_intergenic and strand is not None:
+            # Only opposite-strand annotation overlaps this stranded observation:
+            # intergenic for its own strand, but outside every shared bin.
+            return "intergenic_unannotated", set()
         raise InputError(f"Alignment has no usable aligned blocks on {ref}; cannot classify it.")
